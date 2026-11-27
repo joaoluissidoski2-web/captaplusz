@@ -1,0 +1,13 @@
+
+{
+  "name": "capta-plus",
+  "version": "1.0.0",
+  "description": "Site institucional CAPTA+",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
