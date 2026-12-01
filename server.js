@@ -3,6 +3,68 @@ const path = require("path");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+app.use(express.json({ limit: "20kb" }));
+
+// Chat CAPTA+: credenciais ficam exclusivamente nas variáveis de ambiente do Render.
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
+const adminSessions = new Map();
+const requestCounts = new Map();
+
+function clientIp(req) {
+  return (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").toString().split(",")[0].trim();
+}
+function rateLimit(req, res, key, max = 30, windowMs = 60000) {
+  const now = Date.now();
+  const id = key + ":" + clientIp(req);
+  const old = requestCounts.get(id);
+  if (!old || now - old.start > windowMs) requestCounts.set(id, { start: now, count: 1 });
+  else old.count++;
+  const current = requestCounts.get(id);
+  if (current.count > max) { res.status(429).json({ error: "Muitas tentativas. Aguarde um pouco." }); return false; }
+  return true;
+}
+function requireSupabase(res) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    res.status(503).json({ error: "Chat ainda não configurado no servidor." });
+    return false;
+  }
+  return true;
+}
+async function supabaseRequest(tablePath, method = "GET", body = null, prefer = "") {
+  const headers = {
+    apikey: SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: "Bearer " + SUPABASE_SERVICE_ROLE_KEY,
+    "Content-Type": "application/json"
+  };
+  if (prefer) headers.Prefer = prefer;
+  const response = await fetch(SUPABASE_URL + "/rest/v1/" + tablePath, {
+    method, headers, body: body === null ? undefined : JSON.stringify(body)
+  });
+  const raw = await response.text();
+  let data = null;
+  try { data = raw ? JSON.parse(raw) : null; } catch { data = raw; }
+  if (!response.ok) {
+    const message = data && data.message ? data.message : "Falha ao acessar o banco de dados.";
+    throw new Error(message);
+  }
+  return data;
+}
+function getAdminSession(req) {
+  const cookie = req.headers.cookie || "";
+  const match = cookie.match(/(?:^|;\s*)capta_admin=([^;]+)/);
+  if (!match) return null;
+  const token = decodeURIComponent(match[1]);
+  const expires = adminSessions.get(token);
+  if (!expires || expires < Date.now()) { adminSessions.delete(token); return null; }
+  return token;
+}
+function requireAdmin(req, res, next) {
+  if (!getAdminSession(req)) return res.status(401).json({ error: "Acesso administrativo necessário." });
+  next();
+}
+
 
 // Arquivos de imagem ficam na pasta "imagens", na raiz do projeto.
 // Exemplo: imagens/o-que-fazemos.png
@@ -12,6 +74,89 @@ app.use(express.static(path.join(__dirname, "public")));
 const WHATSAPP_NUMBER = "5542998753570";
 const INSTAGRAM_URL = "https://www.instagram.com/capta.plus/";
 const SITE_URL = "https://captapluss.onrender.com";
+
+// API pública do chat: o banco é acessado somente pelo servidor.
+app.post("/api/chat/start", async (req, res) => {
+  if (!rateLimit(req, res, "chat-start", 8)) return;
+  if (!requireSupabase(res)) return;
+  const name = String(req.body?.name || "").trim().slice(0, 80);
+  if (!name) return res.status(400).json({ error: "Informe seu nome." });
+  try {
+    const rows = await supabaseRequest("conversas?select=id,nome_do_cliente,status,criado_em", "POST", { nome_do_cliente: name, status: "aberta" }, "return=representation");
+    if (!rows || !rows[0]) throw new Error("Não foi possível iniciar a conversa.");
+    res.json({ id: rows[0].id });
+  } catch (error) { console.error("Chat start:", error.message); res.status(500).json({ error: "Não foi possível iniciar o chat agora." }); }
+});
+app.get("/api/chat/:id/messages", async (req, res) => {
+  if (!rateLimit(req, res, "chat-read", 60)) return;
+  if (!requireSupabase(res)) return;
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: "Conversa inválida." });
+  try {
+    const rows = await supabaseRequest("mensagens?select=id,remetente,mensagem,criado_em&conversation_id=eq." + encodeURIComponent(req.params.id) + "&order=criado_em.asc&limit=200");
+    res.json((rows || []).map(m => ({ id: m.id, sender: m.remetente === "admin" ? "admin" : "client", message: m.mensagem, created_at: m.criado_em })));
+  } catch (error) { console.error("Chat read:", error.message); res.status(500).json({ error: "Não foi possível carregar as mensagens." }); }
+});
+app.post("/api/chat/:id/messages", async (req, res) => {
+  if (!rateLimit(req, res, "chat-send", 25)) return;
+  if (!requireSupabase(res)) return;
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: "Conversa inválida." });
+  const message = String(req.body?.message || "").trim().slice(0, 1500);
+  if (!message) return res.status(400).json({ error: "Digite uma mensagem." });
+  try {
+    await supabaseRequest("mensagens", "POST", { conversation_id: req.params.id, remetente: "cliente", mensagem: message }, "return=minimal");
+    res.json({ ok: true });
+  } catch (error) { console.error("Chat send:", error.message); res.status(500).json({ error: "Não foi possível enviar a mensagem." }); }
+});
+
+// Login e painel administrativo do chat.
+app.get("/admin", (req, res) => {
+  res.type("html").send(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CAPTA+ | Administração</title><style>
+  *{box-sizing:border-box}body{margin:0;background:#050914;color:#f5f8ff;font:15px Arial,sans-serif}header{padding:18px 24px;background:#0b1424;border-bottom:1px solid #24364f;display:flex;justify-content:space-between;align-items:center}main{max-width:1100px;margin:30px auto;padding:0 16px}.panel{background:#0b1424;border:1px solid #24364f;border-radius:14px;padding:20px}input,button{font:inherit;border-radius:8px;padding:11px;border:1px solid #29415f}input{background:#07101e;color:white}button{background:#0874ff;color:white;border:0;font-weight:bold;cursor:pointer}.login{max-width:390px;margin:70px auto}.layout{display:grid;grid-template-columns:320px 1fr;gap:16px}.list{min-height:420px;max-height:65vh;overflow:auto}.conv{display:block;width:100%;text-align:left;background:#101d31;border:1px solid #29415f;margin:7px 0;padding:12px}.chat{height:55vh;overflow:auto;display:flex;flex-direction:column;gap:9px;padding:12px}.bubble{padding:10px 12px;background:#172a43;border-radius:10px;max-width:80%;overflow-wrap:anywhere}.bubble.admin{align-self:flex-end;background:#075dbd}.send{display:flex;gap:8px}.send input{flex:1;min-width:0}.muted{color:#9baac0}@media(max-width:700px){.layout{grid-template-columns:1fr}.list{max-height:220px}.chat{height:45vh}}
+  </style></head><body><header><strong>CAPTA+ · Atendimento</strong><button id="logout" style="display:none">Sair</button></header><main><section id="login" class="panel login"><h2>Painel administrativo</h2><p class="muted">Entre para visualizar e responder clientes.</p><form id="loginForm"><input id="password" type="password" placeholder="Senha de administrador" required style="width:100%;margin-bottom:12px"><button style="width:100%">Entrar</button></form><p id="loginError" class="muted"></p></section><section id="dashboard" style="display:none"><div class="layout"><div class="panel"><h3>Conversas</h3><div id="conversationList" class="list">Carregando...</div></div><div class="panel"><h3 id="chatTitle">Selecione uma conversa</h3><div id="adminMessages" class="chat"></div><form id="replyForm" class="send"><input id="reply" placeholder="Escreva sua resposta..." maxlength="1500" disabled><button id="replyButton" disabled>Enviar</button></form></div></div></section></main><script>
+  const $=id=>document.getElementById(id);let active=null,known=[];async function call(url,opts={}){const r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'Erro');return d;}
+  function showDashboard(){ $('login').style.display='none';$('dashboard').style.display='block';$('logout').style.display='block';loadConversations();setInterval(loadConversations,5000);setInterval(()=>{if(active)loadMessages(active);},3000); }
+  $('loginForm').onsubmit=async e=>{e.preventDefault();try{await call('/api/admin/login',{method:'POST',body:JSON.stringify({password:$('password').value})});showDashboard();}catch(err){$('loginError').textContent=err.message;}};
+  $('logout').onclick=async()=>{await call('/api/admin/logout',{method:'POST'}).catch(()=>{});location.reload();};
+  async function loadConversations(){try{const rows=await call('/api/admin/conversations');$('conversationList').innerHTML='';rows.forEach(c=>{const b=document.createElement('button');b.className='conv';b.textContent=c.customer_name+' · '+(['open','aberta'].includes(String(c.status).toLowerCase())?'Aberta':'Encerrada');b.onclick=()=>{active=c.id;$('chatTitle').textContent=c.customer_name;$('reply').disabled=false;$('replyButton').disabled=false;loadMessages(c.id);};$('conversationList').appendChild(b);});if(!rows.length)$('conversationList').textContent='Nenhuma conversa ainda.';}catch(e){$('conversationList').textContent=e.message;}}
+  async function loadMessages(id){try{const rows=await call('/api/admin/conversations/'+id+'/messages');const box=$('adminMessages');box.innerHTML='';rows.forEach(m=>{const d=document.createElement('div');d.className='bubble '+(m.sender==='admin'?'admin':'');d.textContent=(m.sender==='admin'?'Você: ':'Cliente: ')+m.message;box.appendChild(d);});box.scrollTop=box.scrollHeight;}catch(e){}}
+  $('replyForm').onsubmit=async e=>{e.preventDefault();const message=$('reply').value.trim();if(!message||!active)return;$('reply').value='';try{await call('/api/admin/conversations/'+active+'/messages',{method:'POST',body:JSON.stringify({message})});loadMessages(active);}catch(err){alert(err.message);$('reply').value=message;}};
+  call('/api/admin/me').then(showDashboard).catch(()=>{});
+  </script></body></html>`);
+});
+app.post("/api/admin/login", (req, res) => {
+  if (!rateLimit(req, res, "admin-login", 8)) return;
+  if (!ADMIN_PASSWORD) return res.status(503).json({ error: "Configure ADMIN_PASSWORD nas variáveis do Render." });
+  const password = String(req.body?.password || "");
+  if (password !== ADMIN_PASSWORD) return res.status(401).json({ error: "Senha incorreta." });
+  const token = require("crypto").randomBytes(32).toString("hex");
+  adminSessions.set(token, Date.now() + 8 * 60 * 60 * 1000);
+  res.setHeader("Set-Cookie", "capta_admin=" + token + "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800");
+  res.json({ ok: true });
+});
+app.get("/api/admin/me", requireAdmin, (req, res) => res.json({ ok: true }));
+app.post("/api/admin/logout", (req, res) => {
+  const token = getAdminSession(req); if (token) adminSessions.delete(token);
+  res.setHeader("Set-Cookie", "capta_admin=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"); res.json({ ok: true });
+});
+app.get("/api/admin/conversations", requireAdmin, async (req, res) => {
+  if (!requireSupabase(res)) return;
+  try { const rows = await supabaseRequest("conversas?select=id,nome_do_cliente,status,criado_em&order=criado_em.desc&limit=100"); res.json((rows || []).map(c => ({ id: c.id, customer_name: c.nome_do_cliente, status: c.status, created_at: c.criado_em }))); }
+  catch (error) { console.error("Admin conversations:", error.message); res.status(500).json({ error: "Não foi possível carregar as conversas." }); }
+});
+app.get("/api/admin/conversations/:id/messages", requireAdmin, async (req, res) => {
+  if (!requireSupabase(res)) return;
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: "Conversa inválida." });
+  try { const rows = await supabaseRequest("mensagens?select=id,remetente,mensagem,criado_em&conversation_id=eq." + encodeURIComponent(req.params.id) + "&order=criado_em.asc&limit=500"); res.json((rows || []).map(m => ({ id: m.id, sender: m.remetente === "admin" ? "admin" : "client", message: m.mensagem, created_at: m.criado_em }))); }
+  catch (error) { console.error("Admin messages:", error.message); res.status(500).json({ error: "Não foi possível carregar as mensagens." }); }
+});
+app.post("/api/admin/conversations/:id/messages", requireAdmin, async (req, res) => {
+  if (!requireSupabase(res)) return;
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: "Conversa inválida." });
+  const message = String(req.body?.message || "").trim().slice(0, 1500);
+  if (!message) return res.status(400).json({ error: "Digite uma resposta." });
+  try { await supabaseRequest("mensagens", "POST", { conversation_id: req.params.id, remetente: "admin", mensagem: message }, "return=minimal"); res.json({ ok: true }); }
+  catch (error) { console.error("Admin reply:", error.message); res.status(500).json({ error: "Não foi possível enviar a resposta." }); }
+});
 
 app.get("/", (req, res) => {
   res.send(`<!DOCTYPE html>
@@ -586,6 +731,42 @@ app.get("/", (req, res) => {
       </div>
     </div>
   </footer>
+
+  <style>
+    #capta-chat-launch{position:fixed;right:24px;bottom:24px;z-index:2000;border:0;border-radius:999px;background:linear-gradient(120deg,#0874ff,#21c8f6);color:#fff;padding:15px 20px;font-weight:800;box-shadow:0 10px 35px #0874ff55;cursor:pointer}
+    #capta-chat-box{display:none;position:fixed;right:24px;bottom:88px;z-index:2001;width:min(360px,calc(100vw - 32px));height:480px;max-height:70vh;background:#0b1424;border:1px solid #29415f;border-radius:18px;box-shadow:0 20px 70px #0009;overflow:hidden;color:#f5f8ff;font:14px Arial,sans-serif}
+    #capta-chat-box.open{display:flex;flex-direction:column}#capta-chat-head{padding:16px;background:#10213a;display:flex;justify-content:space-between;align-items:center;font-weight:800}
+    #capta-chat-close{background:none;border:0;color:#fff;font-size:22px;cursor:pointer}#capta-chat-messages{padding:14px;flex:1;overflow:auto;display:flex;flex-direction:column;gap:9px}
+    .capta-chat-msg{max-width:85%;padding:10px 12px;border-radius:12px;background:#172a43;overflow-wrap:anywhere}.capta-chat-msg.mine{align-self:flex-end;background:#075dbd}
+    #capta-chat-form{padding:12px;border-top:1px solid #29415f;display:flex;gap:8px}#capta-chat-form input{min-width:0;flex:1;border:1px solid #29415f;border-radius:9px;background:#07101e;color:#fff;padding:11px}
+    #capta-chat-form button,#capta-chat-start button{border:0;border-radius:9px;background:#0874ff;color:white;padding:10px 13px;font-weight:800;cursor:pointer}
+    #capta-chat-start{padding:18px;display:flex;flex-direction:column;gap:10px}#capta-chat-start input{padding:12px;border-radius:9px;border:1px solid #29415f;background:#07101e;color:white}
+    #capta-chat-note{padding:0 14px 10px;color:#9baac0;font-size:11px}
+  </style>
+  <button id="capta-chat-launch" type="button">💬 Fale conosco</button>
+  <section id="capta-chat-box" aria-label="Chat CAPTA+">
+    <header id="capta-chat-head"><span>Atendimento CAPTA+</span><button id="capta-chat-close" type="button" aria-label="Fechar">×</button></header>
+    <div id="capta-chat-start"><strong>Olá! Como podemos te chamar?</strong><input id="capta-chat-name" maxlength="80" placeholder="Seu nome"><button id="capta-chat-begin" type="button">Iniciar conversa</button></div>
+    <div id="capta-chat-messages" style="display:none"></div>
+    <div id="capta-chat-note">Nossa equipe responderá por aqui. Mantenha esta página aberta para acompanhar.</div>
+    <form id="capta-chat-form" style="display:none"><input id="capta-chat-input" maxlength="1500" autocomplete="off" placeholder="Digite sua mensagem..."><button type="submit">Enviar</button></form>
+  </section>
+  <script>
+  (()=>{
+    const launch=document.getElementById('capta-chat-launch'),box=document.getElementById('capta-chat-box');
+    const start=document.getElementById('capta-chat-start'),messages=document.getElementById('capta-chat-messages'),form=document.getElementById('capta-chat-form');
+    const nameInput=document.getElementById('capta-chat-name'),input=document.getElementById('capta-chat-input');
+    let conversation=localStorage.getItem('capta_chat_id')||'',poller=null,lastCount=0;
+    launch.onclick=()=>box.classList.add('open');document.getElementById('capta-chat-close').onclick=()=>box.classList.remove('open');
+    function addMessage(m){const el=document.createElement('div');el.className='capta-chat-msg '+(m.sender==='client'?'mine':'');el.textContent=m.message;messages.appendChild(el);}
+    async function api(url,opts={}){const r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'Não foi possível enviar.');return d;}
+    async function refresh(){if(!conversation)return;try{const rows=await api('/api/chat/'+encodeURIComponent(conversation)+'/messages');if(rows.length!==lastCount){messages.innerHTML='';rows.forEach(addMessage);lastCount=rows.length;messages.scrollTop=messages.scrollHeight;}}catch(e){}}
+    async function begin(){const name=nameInput.value.trim();if(!name){alert('Digite seu nome para começar.');return;}try{const d=await api('/api/chat/start',{method:'POST',body:JSON.stringify({name})});conversation=d.id;localStorage.setItem('capta_chat_id',conversation);start.style.display='none';messages.style.display='flex';form.style.display='flex';await refresh();if(poller)clearInterval(poller);poller=setInterval(refresh,4000);input.focus();}catch(e){alert(e.message);}}
+    document.getElementById('capta-chat-begin').onclick=begin;
+    form.addEventListener('submit',async e=>{e.preventDefault();const message=input.value.trim();if(!message||!conversation)return;input.value='';try{await api('/api/chat/'+encodeURIComponent(conversation)+'/messages',{method:'POST',body:JSON.stringify({message})});await refresh();}catch(err){alert(err.message);input.value=message;}});
+    if(conversation){start.style.display='none';messages.style.display='flex';form.style.display='flex';refresh();poller=setInterval(refresh,4000);}
+  })();
+  </script>
 
   <a class="float-whatsapp" href="https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent("Olá, CAPTA+! Conheci o site e gostaria de conversar sobre a presença digital da minha empresa.")}" target="_blank" rel="noopener" aria-label="Fale com a CAPTA+ pelo WhatsApp">◔</a>
 
