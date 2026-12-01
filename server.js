@@ -85,8 +85,13 @@ app.post("/api/chat/start", async (req, res) => {
     const rows = await supabaseRequest("conversas?select=id,nome_do_cliente,status,criado_em", "POST", { nome_do_cliente: name, status: "aberta" }, "return=representation");
     if (!rows || !rows[0]) throw new Error("Não foi possível iniciar a conversa.");
     res.json({ id: rows[0].id });
-  } catch (error) { console.error("Chat start:", error.message); res.status(500).json({ error: "Não foi possível iniciar o chat agora." }); }
-});
+   } catch (error) {
+  console.error("Chat start:", error);
+  res.status(500).json({
+    error: "Não foi possível iniciar o chat agora.",
+    detalhe: error.message
+  });
+  }});
 app.get("/api/chat/:id/messages", async (req, res) => {
   if (!rateLimit(req, res, "chat-read", 60)) return;
   if (!requireSupabase(res)) return;
