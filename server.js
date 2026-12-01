@@ -35,7 +35,7 @@ function requireSupabase(res) {
 async function supabaseRequest(tablePath, method = "GET", body = null, prefer = "") {
   const headers = {
     apikey: SUPABASE_SERVICE_ROLE_KEY,
-    Authorization: "Bearer " + SUPABASE_SERVICE_ROLE_KEY,
+    
     "Content-Type": "application/json"
   };
   if (prefer) headers.Prefer = prefer;
